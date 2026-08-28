@@ -98,6 +98,10 @@ details[open]>summary::before{transform:rotate(45deg)}
 .hint{font-size:.85rem;color:var(--muted);margin:.4rem 0 0}
 .err{font-size:.9rem;color:var(--bad);margin:.5rem 0 0}
 .err:empty{margin:0}
+#io-text{width:100%;margin-top:.6rem;padding:.6rem .7rem;border:1px solid var(--line);border-radius:10px;
+  background:transparent;color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  font-size:.82rem;line-height:1.35;resize:vertical}
+#sync-note{margin-top:.6rem}
 
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:.55rem}
 .stat{padding:.55rem .1rem}
@@ -213,7 +217,10 @@ footer{text-align:center;color:var(--muted);font-size:.8rem;padding:.5rem 0 1rem
       <button id="import" class="ghost">Импорт JSON</button>
       <input id="file" type="file" accept="application/json,.json" hidden>
     </div>
+    <textarea id="io-text" rows="4" hidden spellcheck="false"
+              placeholder="Вставьте сюда JSON и нажмите «Загрузить из поля»"></textarea>
     <p class="err" id="io-msg"></p>
+    <p class="hint" id="sync-note" hidden></p>
   </section>
 
   <footer id="footer"></footer>
@@ -516,6 +523,141 @@ var Store = {
 };
 
 /* ======================================================================
+   2b. ОБЛАЧНОЕ ХРАНИЛИЩЕ TELEGRAM (чистая часть — без обращений к API)
+
+   CloudStorage даёт «up to 1024 items per user», ключ 1-128 символов из
+   A-Za-z0-9_- и значение 0-4096 символов. JSON в такой лимит не влезает,
+   поэтому записи режутся на куски компактным CSV: 2026-08-01,78.4,82
+   — 19 символов против 47 у JSON, год умещается в два куска.
+   ====================================================================== */
+
+var CLOUD_MAX = 4096, CLOUD_MAX_CHUNKS = 1000, META_KEY = 'meta';
+
+/* state -> строки CSV, по строке на запись */
+function toLines(state) {
+  return state.entries.map(function (e) {
+    return e.date + ',' + e.weight + (e.waist == null ? '' : ',' + e.waist);
+  });
+}
+
+/* Нарезка по границам строк: строка никогда не разрывается между кусками.
+   Одна строка — максимум 22 символа, так что в лимит она влезает всегда. */
+function chunkLines(lines, max) {
+  max = max || CLOUD_MAX;
+  var out = [], cur = '';
+  for (var i = 0; i < lines.length; i++) {
+    var add = (cur === '' ? '' : '\n') + lines[i];
+    if (cur !== '' && cur.length + add.length > max) { out.push(cur); cur = lines[i]; }
+    else { cur += add; }
+  }
+  if (cur !== '' || out.length === 0) out.push(cur);
+  return out;
+}
+
+function parseLines(text) {
+  var rows = String(text == null ? '' : text).split('\n'), out = [];
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i].trim();
+    if (!r) continue;
+    var p = r.split(',');
+    var e = normalizeEntry({ date: p[0], weight: p[1], waist: p.length > 2 ? p[2] : undefined });
+    if (e) out.push(e);
+  }
+  return out;
+}
+
+function makeMeta(state, chunkCount) {
+  return JSON.stringify({ v: 1, t: state.target_weight, c: chunkCount });
+}
+
+function deserialize(metaStr, chunkTexts) {
+  var target = DEFAULT_TARGET;
+  try {
+    var m = JSON.parse(metaStr);
+    var t = m && num(m.t);
+    if (t !== null && t >= MIN_W && t <= MAX_W) target = round1(t);
+  } catch (e) { /* мета битая — цель по умолчанию, записи всё равно читаем */ }
+  var all = [];
+  for (var i = 0; i < chunkTexts.length; i++) all = all.concat(parseLines(chunkTexts[i]));
+  return normalize({ target_weight: target, entries: all }).state;
+}
+
+/* Объединение двух устройств: union по датам, при конфликте одной даты
+   выигрывает incoming (облако). Записи за разные дни не теряются никогда. */
+function mergeStates(base, incoming) {
+  var map = {}, i;
+  for (i = 0; i < base.entries.length; i++) map[base.entries[i].date] = base.entries[i];
+  for (i = 0; i < incoming.entries.length; i++) map[incoming.entries[i].date] = incoming.entries[i];
+  var dates = Object.keys(map).sort();
+  return { target_weight: incoming.target_weight, entries: dates.map(function (d) { return map[d]; }) };
+}
+
+function sameState(a, b) {
+  if (!a || !b) return false;
+  if (a.target_weight !== b.target_weight) return false;
+  var la = toLines(a), lb = toLines(b);
+  return la.length === lb.length && la.join('\n') === lb.join('\n');
+}
+
+/* --- работа с самим API CloudStorage; cs передаётся снаружи, чтобы тесты
+       могли подсунуть фальшивку и прогнать полный цикл без Telegram --- */
+
+function cloudLoad(cs, cb) {
+  cs.getItem(META_KEY, function (err, metaStr) {
+    if (err) return cb(err);
+    if (!metaStr) return cb(null, null);              /* в облаке пусто */
+    var n = 0;
+    try { n = JSON.parse(metaStr).c || 0; } catch (e) { n = 0; }
+    if (!n) return cb(null, deserialize(metaStr, []));
+    var keys = [];
+    for (var i = 0; i < n; i++) keys.push('d' + i);
+    cs.getItems(keys, function (err2, values) {
+      if (err2) return cb(err2);
+      var arr = [];
+      for (var j = 0; j < keys.length; j++) {
+        var v = values && (Array.isArray(values) ? values[j] : values[keys[j]]);
+        arr.push(v == null ? '' : v);
+      }
+      cb(null, deserialize(metaStr, arr));
+    });
+  });
+}
+
+/* Пишет только изменившиеся куски. Порядок важен: сначала куски, потом мета,
+   потом уборка лишних ключей — мета никогда не ссылается на то, чего ещё нет. */
+function cloudSave(cs, state, prev, cb) {
+  var chunks = chunkLines(toLines(state), CLOUD_MAX);
+  if (chunks.length > CLOUD_MAX_CHUNKS) {
+    return cb(new Error('слишком много записей для облака Telegram'));
+  }
+  var meta = makeMeta(state, chunks.length);
+  prev = prev || { meta: null, chunks: [] };
+  var ops = [], i;
+  for (i = 0; i < chunks.length; i++) {
+    if (prev.chunks[i] !== chunks[i]) ops.push({ key: 'd' + i, value: chunks[i] });
+  }
+  if (prev.meta !== meta) ops.push({ key: META_KEY, value: meta });
+  var stale = [];
+  for (i = chunks.length; i < prev.chunks.length; i++) stale.push('d' + i);
+
+  var written = { meta: meta, chunks: chunks };
+  if (!ops.length && !stale.length) return cb(null, written);
+
+  var k = 0;
+  (function step() {
+    if (k >= ops.length) {
+      if (!stale.length) return cb(null, written);
+      return cs.removeItems(stale, function (err) { cb(err || null, written); });
+    }
+    var op = ops[k++];
+    cs.setItem(op.key, op.value, function (err) {
+      if (err) return cb(err);
+      step();
+    });
+  })();
+}
+
+/* ======================================================================
    3. ФОРМАТИРОВАНИЕ
    ====================================================================== */
 
@@ -563,7 +705,7 @@ var el = {};
 ['hero', 'weight', 'save', 'entry-err', 'entry-card', 'date', 'waist', 'alt-date', 'alt-waist',
  'empty', 'summary-card', 'stats', 'warn', 'chart-card', 'chart', 'chart-fallback', 'range',
  'log-card', 'log', 'log-list', 'log-title', 'target', 'export', 'import', 'file', 'io-msg',
- 'footer', 'toast'].forEach(function (id) {
+ 'io-text', 'sync-note', 'footer', 'toast'].forEach(function (id) {
   el[id.replace(/-(\w)/g, function (_, c) { return c.toUpperCase(); })] = document.getElementById(id);
 });
 
@@ -571,9 +713,52 @@ var state = { target_weight: DEFAULT_TARGET, entries: [] };
 var storageNote = null, chart = null, chartRange = '90';
 var editingDate = null, pendingDelete = null, pendingTimer = null;
 
+/* Telegram: TG — сам WebApp, CS — CloudStorage, cloudPrev — что реально лежит
+   в облаке, чтобы не переписывать неизменившиеся куски. */
+var TG = null, CS = null, cloudPrev = null, cloudTimer = null, cloudNote = null;
+var CLOUD_DEBOUNCE = 800;
+
+function haptic(kind) {
+  try {
+    if (!TG || !TG.HapticFeedback) return;
+    if (kind === 'success') TG.HapticFeedback.notificationOccurred('success');
+    else if (kind === 'warning') TG.HapticFeedback.notificationOccurred('warning');
+    else TG.HapticFeedback.impactOccurred('light');
+  } catch (e) { /* тактильная отдача — украшение, её отсутствие ничего не ломает */ }
+}
+
+/* window.confirm в WebView Telegram ненадёжен — там свой диалог. */
+function confirmAsk(msg, cb) {
+  if (TG && typeof TG.showConfirm === 'function') {
+    try { TG.showConfirm(msg, function (ok) { cb(!!ok); }); return; }
+    catch (e) { /* падаем на обычный confirm */ }
+  }
+  cb(window.confirm(msg));
+}
+
 function persist() {
+  /* локальная копия пишется всегда: она же мгновенная отрисовка при следующем
+     открытии и запасной аэродром, если облако недоступно */
   var err = Store.save(state);
-  if (err) el.ioMsg.textContent = err;
+  if (err && !CS) { el.ioMsg.textContent = err; return; }
+  if (!CS) return;
+  clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(flushCloud, CLOUD_DEBOUNCE);
+}
+
+function flushCloud() {
+  if (!CS) return;
+  var snapshot = { target_weight: state.target_weight, entries: state.entries.slice() };
+  cloudSave(CS, snapshot, cloudPrev, function (err, written) {
+    if (err) {
+      cloudNote = 'Не удалось сохранить в облако Telegram: ' + (err.message || err) +
+                  '. Записи целы в памяти телефона, попробую снова при следующем изменении.';
+      el.ioMsg.textContent = cloudNote;
+      return;
+    }
+    cloudPrev = written;
+    if (cloudNote) { cloudNote = null; el.ioMsg.textContent = ''; }
+  });
 }
 function toast(text) {
   el.toast.textContent = text || '✓ записано';
@@ -712,7 +897,7 @@ el.logList.addEventListener('click', function (ev) {
   if (act === 'del2') {
     clearPending();
     Store.remove(state, date);
-    persist(); render(); toast('запись удалена');
+    persist(); render(); toast('запись удалена'); haptic('light');
     return;
   }
   if (act === 'apply') {
@@ -772,6 +957,7 @@ function saveEntry() {
   void el.entryCard.offsetWidth;
   el.entryCard.classList.add('flash');
   toast(existed ? '✓ запись за ' + dateShort(entry.date) + ' обновлена' : '✓ записано');
+  haptic('success');
   el.weight.focus();
 }
 
@@ -792,11 +978,56 @@ el.target.addEventListener('change', function () {
   persist(); render();
 });
 
-/* --- экспорт / импорт --- */
+/* --- экспорт / импорт ---
+   В Telegram скачивание файлов из WebView заблокировано, поэтому там обмен
+   идёт через буфер обмена и текстовое поле, а в обычном браузере — файлами. */
+
+function exportText() {
+  return JSON.stringify({ target_weight: state.target_weight, entries: state.entries }, null, 2);
+}
+
+function applyImport(text, done) {
+  var parsed;
+  try { parsed = Store.parseImport(text); }
+  catch (e) {
+    el.ioMsg.textContent = 'Импорт отменён, данные не тронуты. ' + e.message;
+    haptic('warning');
+    if (done) done(false);
+    return;
+  }
+  var msg = 'Заменить текущие данные (' + state.entries.length + ' зап.) на импортируемые (' +
+            parsed.state.entries.length + ' зап.)?';
+  confirmAsk(msg, function (ok) {
+    if (!ok) { if (done) done(false); return; }
+    state = parsed.state;
+    cloudPrev = null;                 /* всё переписываем заново */
+    clearPending(); editingDate = null;
+    persist(); render();
+    el.ioMsg.textContent = parsed.dropped
+      ? 'Импортировано. Пропущено некорректных записей: ' + parsed.dropped + '.' : '';
+    toast('импортировано'); haptic('success');
+    if (done) done(true);
+  });
+}
+
 el.export.addEventListener('click', function () {
   el.ioMsg.textContent = '';
+  var data = exportText();
+  if (CS) {                            /* режим Telegram — в буфер обмена */
+    var fallback = function () {
+      el.ioText.hidden = false;
+      el.ioText.value = data;
+      el.ioText.focus(); el.ioText.select();
+      el.ioMsg.textContent = 'Буфер обмена недоступен — текст выделен в поле ниже, скопируйте вручную.';
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(data)
+        .then(function () { toast('JSON скопирован'); haptic('success'); })
+        .catch(fallback);
+    } else { fallback(); }
+    return;
+  }
   try {
-    var data = JSON.stringify({ target_weight: state.target_weight, entries: state.entries }, null, 2);
     var url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
     var a = document.createElement('a');
     a.href = url; a.download = 'recomp-' + todayIso() + '.json';
@@ -808,7 +1039,21 @@ el.export.addEventListener('click', function () {
   }
 });
 
-el.import.addEventListener('click', function () { el.file.click(); });
+el.import.addEventListener('click', function () {
+  el.ioMsg.textContent = '';
+  if (!CS) { el.file.click(); return; }
+  if (el.ioText.hidden) {              /* первый тап — показать поле */
+    el.ioText.hidden = false;
+    el.ioText.value = '';
+    el.ioText.focus();
+    el.ioMsg.textContent = 'Вставьте JSON в поле и нажмите «Загрузить из поля» ещё раз.';
+    return;
+  }
+  var text = el.ioText.value.trim();
+  if (!text) { el.ioMsg.textContent = 'Поле пустое — вставьте в него JSON.'; return; }
+  applyImport(text, function (okDone) { if (okDone) { el.ioText.value = ''; el.ioText.hidden = true; } });
+});
+
 el.file.addEventListener('change', function () {
   var f = el.file.files && el.file.files[0];
   if (!f) return;
@@ -816,22 +1061,7 @@ el.file.addEventListener('change', function () {
   var reader = new FileReader();
   reader.onerror = function () { el.ioMsg.textContent = 'Файл не читается.'; el.file.value = ''; };
   reader.onload = function () {
-    var parsed;
-    try { parsed = Store.parseImport(String(reader.result)); }
-    catch (e) {
-      el.ioMsg.textContent = 'Импорт отменён, данные не тронуты. ' + e.message;
-      el.file.value = '';
-      return;
-    }
-    var msg = 'Заменить текущие данные (' + state.entries.length + ' зап.) на импортируемые (' +
-              parsed.state.entries.length + ' зап.)?';
-    if (!window.confirm(msg)) { el.file.value = ''; return; }
-    state = parsed.state;
-    clearPending(); editingDate = null;
-    persist(); render();
-    el.ioMsg.textContent = parsed.dropped ? ('Импортировано. Пропущено некорректных записей: ' + parsed.dropped + '.') : '';
-    toast('импортировано');
-    el.file.value = '';
+    applyImport(String(reader.result), function () { el.file.value = ''; });
   };
   reader.readAsText(f);
 });
@@ -1029,7 +1259,8 @@ function render() {
   if (has) { renderStats(m); renderLog(); renderChart(m); }
   else if (storageNote) { el.summaryCard.hidden = false; el.stats.innerHTML = ''; el.warn.innerHTML = '<div>' + storageNote + '</div>'; }
   el.footer.textContent = has
-    ? 'Записей: ' + state.entries.length + ' · данные хранятся только в этом браузере'
+    ? 'Записей: ' + state.entries.length +
+      (CS ? ' · в облаке Telegram' : ' · данные хранятся только в этом браузере')
     : '';
 }
 
@@ -1172,10 +1403,158 @@ function runTests() {
   ok('импорт без entries бросает ошибку', (function () {
     try { Store.parseImport('{"target_weight":74}'); return false; } catch (e) { return true; } })());
 
+  /* 12. сериализация для облака Telegram */
+  var st12 = { target_weight: 74, entries: [
+    { date: '2026-01-01', weight: 80, waist: 88 },
+    { date: '2026-01-02', weight: 79.8 }
+  ] };
+  var lines12 = toLines(st12);
+  ok('CSV-строка с талией', lines12[0] === '2026-01-01,80,88', lines12[0]);
+  ok('CSV-строка без талии', lines12[1] === '2026-01-02,79.8', lines12[1]);
+  ok('CSV компактнее JSON', lines12[0].length < JSON.stringify(st12.entries[0]).length);
+  var rt = deserialize(makeMeta(st12, 1), chunkLines(lines12));
+  ok('круговой рейс не теряет записи', rt.entries.length === 2);
+  ok('круговой рейс сохраняет цель', rt.target_weight === 74);
+  ok('круговой рейс сохраняет талию', rt.entries[0].waist === 88);
+  ok('круговой рейс не выдумывает талию', rt.entries[1].waist === undefined);
+
+  /* 13. нарезка кусков под лимит 4096 символов */
+  var many = [], baseDay = toDay('2024-01-01');
+  for (i = 0; i < 400; i++) {
+    many.push({ date: fromDay(baseDay + i), weight: round1(80 - i * 0.01), waist: round1(88 - i * 0.005) });
+  }
+  var st13 = { target_weight: 70, entries: many };
+  var chunks13 = chunkLines(toLines(st13), CLOUD_MAX);
+  var allFit = chunks13.every(function (c) { return c.length <= CLOUD_MAX; });
+  ok('400 записей режутся на куски по 4096', allFit && chunks13.length > 1, chunks13.map(function (c) { return c.length; }));
+  var noSplitLine = chunks13.every(function (c) {
+    return c.split('\n').every(function (l) { return /^\d{4}-\d{2}-\d{2},/.test(l); });
+  });
+  ok('строки не разрываются между кусками', noSplitLine);
+  var back13 = deserialize(makeMeta(st13, chunks13.length), chunks13);
+  ok('400 записей возвращаются целиком', back13.entries.length === 400, back13.entries.length);
+  ok('год данных влезает в два куска', chunkLines(toLines({ entries: many.slice(0, 365) }), CLOUD_MAX).length <= 2);
+  ok('пустой список даёт один пустой кусок', chunkLines([], CLOUD_MAX).length === 1);
+
+  /* 14. слияние устройств */
+  var A = { target_weight: 74, entries: [
+    { date: '2026-01-01', weight: 80 }, { date: '2026-01-02', weight: 79.9 }] };
+  var B = { target_weight: 72, entries: [
+    { date: '2026-01-02', weight: 77.7 }, { date: '2026-01-03', weight: 79.5 }] };
+  var mg = mergeStates(A, B);
+  ok('слияние объединяет разные дни', mg.entries.length === 3, mg.entries.length);
+  ok('при конфликте одной даты выигрывает облако', mg.entries[1].weight === 77.7, mg.entries[1]);
+  ok('слияние сохраняет порядок дат', mg.entries[0].date === '2026-01-01' && mg.entries[2].date === '2026-01-03');
+  ok('цель берётся из облака', mg.target_weight === 72);
+  ok('sameState различает состояния', sameState(A, A) === true && sameState(A, B) === false);
+
   console.log((fail === 0 ? '%c✓ ' : '%c✗ ') + pass + ' из ' + (pass + fail) + ' проверок пройдено',
               'color:' + (fail === 0 ? '#3f7a55' : '#b3573c') + ';font-weight:600');
   console.groupEnd();
   return { pass: pass, fail: fail };
+}
+
+/* Полный цикл записи и чтения облака на поддельном CloudStorage:
+   без него облачный код уехал бы к пользователю непроверенным. */
+function fakeCloudStorage() {
+  var mem = {}, writes = 0, reads = 0, removes = 0;
+  var async = function (fn) { setTimeout(fn, 0); };
+  return {
+    _mem: mem,
+    stats: function () { return { writes: writes, reads: reads, removes: removes }; },
+    resetStats: function () { writes = reads = removes = 0; },
+    setItem: function (k, v, cb) {
+      async(function () {
+        if (!/^[A-Za-z0-9_-]{1,128}$/.test(k)) return cb && cb('bad key: ' + k);
+        if (String(v).length > CLOUD_MAX) return cb && cb('value too long: ' + String(v).length);
+        if (Object.keys(mem).length >= 1024 && !(k in mem)) return cb && cb('too many keys');
+        writes++; mem[k] = String(v); cb && cb(null, true);
+      });
+    },
+    getItem: function (k, cb) { async(function () { reads++; cb(null, k in mem ? mem[k] : ''); }); },
+    getItems: function (keys, cb) {
+      async(function () {
+        reads++;
+        var o = {};
+        for (var i = 0; i < keys.length; i++) o[keys[i]] = keys[i] in mem ? mem[keys[i]] : '';
+        cb(null, o);
+      });
+    },
+    removeItem: function (k, cb) { async(function () { removes++; delete mem[k]; cb && cb(null, true); }); },
+    removeItems: function (keys, cb) {
+      async(function () { removes++; keys.forEach(function (k) { delete mem[k]; }); cb && cb(null, true); });
+    },
+    getKeys: function (cb) { async(function () { reads++; cb(null, Object.keys(mem)); }); }
+  };
+}
+
+function runCloudTests(done) {
+  var pass = 0, fail = 0;
+  function ok(name, cond, extra) {
+    if (cond) pass++;
+    else { fail++; console.error('✗ ' + name, extra === undefined ? '' : extra); }
+  }
+  function finish() {
+    console.log((fail === 0 ? '%c✓ ' : '%c✗ ') + pass + ' из ' + (pass + fail) +
+                ' проверок облака пройдено', 'color:' + (fail === 0 ? '#3f7a55' : '#b3573c') + ';font-weight:600');
+    console.groupEnd();
+    window.__cloudTests = { pass: pass, fail: fail };
+    if (done) done({ pass: pass, fail: fail });
+  }
+
+  console.group('%cПроверки облачного хранилища', 'font-weight:600');
+  var cs = fakeCloudStorage();
+
+  cloudLoad(cs, function (err, empty) {
+    ok('чтение пустого облака не ошибка', !err && empty === null, { err: err, empty: empty });
+
+    var base = toDay('2025-01-01'), entries = [];
+    for (var i = 0; i < 300; i++) {
+      entries.push({ date: fromDay(base + i), weight: round1(82 - i * 0.02) });
+    }
+    if (entries[0]) entries[0].waist = 90;
+    var st = { target_weight: 73.5, entries: entries };
+
+    cloudSave(cs, st, null, function (e1, written1) {
+      ok('запись 300 записей прошла', !e1, e1);
+      ok('ключи в облаке — мета и куски',
+         Object.keys(cs._mem).sort().join(',') === ['meta'].concat(written1.chunks.map(function (_, j) { return 'd' + j; })).sort().join(','),
+         Object.keys(cs._mem));
+      ok('каждый кусок в пределах 4096',
+         written1.chunks.every(function (c) { return c.length <= CLOUD_MAX; }));
+
+      cloudLoad(cs, function (e2, back) {
+        ok('чтение вернуло состояние', !e2 && !!back, e2);
+        ok('все 300 записей на месте', back.entries.length === 300, back && back.entries.length);
+        ok('цель пережила круг', back.target_weight === 73.5, back && back.target_weight);
+        ok('талия пережила круг', back.entries[0].waist === 90, back && back.entries[0]);
+        ok('состояния совпадают побайтно', sameState(st, back));
+
+        /* правка одной записи в конце: должен перезаписаться один кусок и мета */
+        cs.resetStats();
+        var st2 = { target_weight: 73.5, entries: entries.slice() };
+        st2.entries[299] = { date: st2.entries[299].date, weight: 70.1 };
+        cloudSave(cs, st2, written1, function (e3, written2) {
+          ok('правка сохранилась', !e3, e3);
+          var w = cs.stats().writes;
+          ok('переписан только изменившийся кусок, не всё облако', w <= 2, 'записей в облако: ' + w);
+
+          /* усечение до 5 записей: лишние ключи должны исчезнуть */
+          var st3 = { target_weight: 73.5, entries: entries.slice(0, 5) };
+          cloudSave(cs, st3, written2, function (e4) {
+            ok('усечение сохранилось', !e4, e4);
+            cloudLoad(cs, function (e5, small) {
+              ok('после усечения читается 5 записей', !e5 && small.entries.length === 5,
+                 small && small.entries.length);
+              ok('устаревшие куски удалены из облака',
+                 Object.keys(cs._mem).sort().join(',') === 'd0,meta', Object.keys(cs._mem));
+              finish();
+            });
+          });
+        });
+      });
+    });
+  });
 }
 
 /* ======================================================================
@@ -1207,16 +1586,156 @@ function generateSampleData(days, noise) {
 }
 
 /* ======================================================================
-   9. СТАРТ
+   9. TELEGRAM MINI APP
+
+   Скрипт telegram-web-app.js внешний, и грузить его всегда — значит потерять
+   честный офлайн. Поэтому подключаем его только если признаки Telegram уже
+   видны: клиент кладёт свои параметры в location.hash либо ставит мост в window.
+   Вне Telegram запроса в сеть не происходит вовсе.
    ====================================================================== */
 
-var loaded = Store.load();
-state = loaded.state;
-storageNote = loaded.error;
-el.date.value = todayIso();
-el.target.value = state.target_weight;
-render();
-try { el.weight.focus(); } catch (e) {}
+function looksLikeTelegram() {
+  try {
+    if (String(location.hash).indexOf('tgWebApp') >= 0) return true;
+    if (window.TelegramWebviewProxy) return true;
+    if (window.Telegram && window.Telegram.WebApp) return true;
+  } catch (e) { /* доступ к hash/window может быть ограничен — считаем, что не Telegram */ }
+  return false;
+}
+
+function withTelegram(cb) {
+  if (window.Telegram && window.Telegram.WebApp) return cb(window.Telegram.WebApp);
+  if (!looksLikeTelegram()) return cb(null);
+  var done = false;
+  var finish = function () {
+    if (done) return;
+    done = true;
+    cb((window.Telegram && window.Telegram.WebApp) || null);
+  };
+  var s = document.createElement('script');
+  s.src = 'https://telegram.org/js/telegram-web-app.js';
+  s.onload = finish;
+  s.onerror = finish;
+  setTimeout(finish, 4000);            /* сеть молчит — работаем как обычная страница */
+  document.head.appendChild(s);
+}
+
+/* Фон, текст и разделители берём у клиента, чтобы приложение не выглядело
+   чужой карточкой. Смысловые цвета — свои: зелёный «к цели», терракота «от
+   цели», синий для талии несут информацию, их отдавать чужой теме нельзя. */
+function applyTelegramTheme(tg) {
+  var p = (tg && tg.themeParams) || {};
+  var dark = tg && tg.colorScheme === 'dark';
+  var root = document.documentElement;
+  var setv = function (name, val) {
+    if (typeof val === 'string' && /^#[0-9a-f]{3,8}$/i.test(val.trim())) {
+      root.style.setProperty(name, val.trim());
+    }
+  };
+  setv('--bg', p.secondary_bg_color || p.bg_color);
+  setv('--card', p.section_bg_color || p.bg_color);
+  setv('--fg', p.text_color);
+  setv('--muted', p.hint_color || p.subtitle_text_color);
+  setv('--line', p.section_separator_color);
+  var acc = dark
+    ? { good: '#7cb591', bad: '#dd8f70', flat: '#8e867c', waist: '#88b0c6',
+        raw: '#6b645c', ema: '#cfc8bf', reg: '#9a8f80', target: '#c2a76f', danger: '#dd8f70' }
+    : { good: '#3f7a55', bad: '#b3573c', flat: '#857d74', waist: '#5d8298',
+        raw: '#b0a89f', ema: '#3f4b53', reg: '#8a7f70', target: '#a08a5f', danger: '#b3573c' };
+  for (var k in acc) if (Object.prototype.hasOwnProperty.call(acc, k)) {
+    root.style.setProperty('--' + k, acc[k]);
+  }
+  if (!p.section_separator_color) root.style.setProperty('--line', dark ? '#332f2b' : '#e6e1d9');
+}
+
+function initTelegram(tg, done) {
+  TG = tg;
+  try { tg.ready(); } catch (e) {}
+  try { tg.expand(); } catch (e) {}
+  applyTelegramTheme(tg);
+  try {
+    tg.onEvent('themeChanged', function () {
+      applyTelegramTheme(tg);
+      if (state.entries.length) renderChart(Calc.analyze(state, todayIso()));
+    });
+  } catch (e) {}
+
+  el.export.textContent = 'Скопировать JSON';
+  el.import.textContent = 'Загрузить из поля';
+
+  var cs = tg.CloudStorage;
+  if (!cs || typeof cs.getItem !== 'function') {
+    /* клиент старше Bot API 6.9 — остаёмся на локальном хранилище */
+    cloudNote = null;
+    storageNote = 'Ваша версия Telegram не поддерживает облачное хранилище — ' +
+                  'записи сохраняются только в этом клиенте. Обновите приложение, ' +
+                  'чтобы история синхронизировалась между устройствами.';
+    el.syncNote.hidden = false;
+    el.syncNote.textContent = 'Синхронизация недоступна: нужен Telegram новее.';
+    return done();
+  }
+
+  CS = cs;
+  el.syncNote.hidden = false;
+  el.syncNote.textContent = 'Записи хранятся в облаке Telegram и видны на всех ваших устройствах.';
+
+  /* Клиент может не ответить вовсе — тогда просто остаёмся на локальной копии,
+     а не висим молча с обещанием синхронизации. */
+  var settled = false;
+  var once = function (fn) { return function () { if (settled) return; settled = true; fn.apply(null, arguments); }; };
+  var finishLoad = once(done);
+  setTimeout(function () {
+    if (settled) return;
+    storageNote = 'Облако Telegram не ответило вовремя. Показаны записи из памяти ' +
+                  'этого устройства; синхронизация продолжится при следующем изменении.';
+    el.syncNote.textContent = 'Облако не ответило — работаем с локальной копией.';
+    finishLoad();
+  }, 6000);
+
+  cloudLoad(CS, function (err, cloudState) {
+    if (settled) return;
+    if (err) {
+      storageNote = 'Не удалось прочитать облако Telegram (' + (err.message || err) +
+                    '). Показаны записи из памяти этого устройства.';
+      return finishLoad();
+    }
+    if (!cloudState) {                  /* в облаке пусто — заливаем то, что есть локально */
+      cloudPrev = null;
+      if (state.entries.length) flushCloud();
+      return finishLoad();
+    }
+    var merged = mergeStates(state, cloudState);
+    var wasLocalOnly = !sameState(merged, cloudState);
+    state = merged;
+    cloudPrev = null;
+    Store.save(state);
+    if (wasLocalOnly) flushCloud();     /* на этом устройстве были записи, которых нет в облаке */
+    finishLoad();
+  });
+}
+
+/* ======================================================================
+   10. СТАРТ
+   ====================================================================== */
+
+function boot() {
+  var loaded = Store.load();
+  state = loaded.state;
+  storageNote = loaded.error;
+  el.date.value = todayIso();
+  el.target.value = state.target_weight;
+  render();                              /* мгновенная отрисовка из локальной копии */
+  try { el.weight.focus(); } catch (e) {}
+
+  withTelegram(function (tg) {
+    if (!tg) return;
+    initTelegram(tg, function () {
+      el.target.value = state.target_weight;
+      render();
+    });
+  });
+}
+boot();
 
 /* Офлайн-режим на хостинге. По file:// и http:// сервис-воркер не регистрируется —
    там страница и так работает целиком из одного файла. */
@@ -1230,11 +1749,21 @@ if ('serviceWorker' in navigator && secureHost) {
 
 window.Calc = Calc;
 window.Store = Store;
+window.Cloud = {
+  toLines: toLines, chunkLines: chunkLines, parseLines: parseLines, makeMeta: makeMeta,
+  deserialize: deserialize, mergeStates: mergeStates, sameState: sameState,
+  load: cloudLoad, save: cloudSave, fake: fakeCloudStorage
+};
+/* точка входа для проверки телеграм-режима без Telegram */
+window.recompTelegram = { init: initTelegram, detect: looksLikeTelegram, theme: applyTelegramTheme };
 window.runTests = runTests;
+window.runCloudTests = runCloudTests;
 window.generateSampleData = generateSampleData;
 window.recompState = function () { return state; };
+window.recompMode = function () { return CS ? 'telegram-cloud' : (TG ? 'telegram-local' : 'browser'); };
 
 runTests();
+runCloudTests();
 console.log('%cgenerateSampleData()%c — 60 дней синтетических данных (шум ±1.2 кг); ' +
             '%cgenerateSampleData(60, 0.3)%c — тише шум, тренд станет значимым; %crunTests()%c — прогнать проверки заново.',
             'font-weight:600', '', 'font-weight:600', '', 'font-weight:600', '');

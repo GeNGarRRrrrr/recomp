@@ -1,7 +1,7 @@
 /* Service worker: страница должна открываться без сети.
    Стратегия — отдать из кэша сразу, а в фоне подтянуть свежую версию.
    Значит, после обновления сайта новая версия появится со второго открытия. */
-var CACHE = 'recomp-v1';
+var CACHE = 'recomp-v2';
 var ASSETS = ['./', './index.html', './manifest.webmanifest',
               './icon-192.png', './icon-512.png', './icon-180.png'];
 
